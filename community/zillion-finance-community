@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Manage a private Finance (Community Edition) installation and launch its stdio MCP server."""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+LABEL = "org.zillion.finance.community"
+DOCKER = shutil.which("docker") or "docker"
+DB_ENV = "FINANCE_DATABASE_URL=postgresql://postgres@localhost/finance?host=/var/run/postgresql"
+
+
+def docker(*args, **kwargs):
+    return subprocess.run([DOCKER, *args], check=True, **kwargs)
+
+
+def execute(container, *args, **kwargs):
+    return docker("exec", "-i", "-u", "postgres", container, *args, **kwargs)
+
+
+def sql(container, text):
+    return (
+        execute(
+            container,
+            "psql",
+            "-XqtA",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            "finance",
+            input=text.encode(),
+            stdout=subprocess.PIPE,
+        )
+        .stdout.decode()
+        .strip()
+    )
+
+
+def bundled_release():
+    release = json.loads((ROOT / "release.json").read_text())
+    for name, digest in release["files"].items():
+        file = ROOT / "image" / name
+        if hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+            raise ValueError("Package checksum mismatch: " + name)
+    return release
+
+
+@contextlib.contextmanager
+def locked(folder):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (folder / "control.lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            stream.seek(0)
+            if not stream.read(1):
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def identity(container, instance):
+    label = docker(
+        "inspect",
+        "--format",
+        '{{index .Config.Labels "' + LABEL + '"}}',
+        container,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+    if label != instance:
+        raise ValueError("Container is outside this Finance (Community Edition) installation")
+
+
+def ready(container):
+    for attempt in range(120):
+        result = subprocess.run(
+            [
+                DOCKER,
+                "exec",
+                "-u",
+                "postgres",
+                container,
+                "sh",
+                "-c",
+                'test "$(cat /proc/1/comm)" = postgres && pg_isready -q -d finance',
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            return
+        time.sleep(0.5)
+    raise ValueError("Local PostgreSQL did not become ready")
+
+
+def provision(container, restore=None):
+    sql(container, "CREATE ROLE finance_community LOGIN;")
+    if restore:
+        with restore.open("rb") as stream:
+            execute(
+                container,
+                "pg_restore",
+                "--single-transaction",
+                "--exit-on-error",
+                "--no-owner",
+                "--no-acl",
+                "-d",
+                "finance",
+                stdin=stream,
+            )
+    if restore:
+        if (
+            sql(
+                container, "SELECT count(*) FROM finance_community_identity WHERE singleton"
+            )
+            != "1"
+        ):
+            raise ValueError("Expected a Finance (Community Edition) backup with exactly one owner")
+    execute(container, "env", DB_ENV, "finance-migrate")
+    execute(
+        container,
+        "psql",
+        "-Xq",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-v",
+        "runtime_role=finance_community",
+        "-d",
+        "finance",
+        "-f",
+        "/opt/finance/runtime-grants.sql",
+        "-f",
+        "/opt/finance/identity.sql",
+        stdout=subprocess.DEVNULL,
+    )
+    check_mcp(container)
+
+
+def check_mcp(container):
+    # Check real initialization and restricted-role schema access before activation.
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "installer", "version": "1"},
+        },
+    }
+    output = docker(
+        "exec",
+        "-i",
+        "-u",
+        "finance_community",
+        container,
+        "finance-community-mcp",
+        input=json.dumps(request) + "\n",
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout
+    if json.loads(output)["result"]["serverInfo"]["name"] != "zillion-finance-community":
+        raise ValueError("MCP readiness check failed")
+
+
+def dump(container, path):
+    # Publish only a complete dump. Hard linking refuses an existing destination.
+    with tempfile.NamedTemporaryFile(dir=path.parent) as stream:
+        execute(container, "pg_dump", "-Fc", "-d", "finance", stdout=stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.seek(0)
+        execute(container, "pg_restore", "--list", stdin=stream, stdout=subprocess.DEVNULL)
+        os.link(stream.name, path)
+
+
+def accounting_snapshot(container):
+    return sql(
+        container,
+        """SELECT md5(coalesce(string_agg(
+        jsonb_build_array(id, finance_trial_balance(id,'infinity'::date))::text,
+        '' ORDER BY id),'')) FROM finance_books""",
+    )
+
+
+def install(folder, instance, state, action, restore):
+    release = bundled_release()
+    build = release["build"]
+    if state and action == "init" and state["build"] == build:
+        docker("start", state["container"], stdout=subprocess.DEVNULL)
+        ready(state["container"])
+        return
+    if state and action != "upgrade":
+        raise ValueError(
+            "Use upgrade for an existing instance or restore into a fresh --instance"
+        )
+    if action == "upgrade" and not state:
+        raise ValueError("No existing installation to upgrade")
+    if restore and not restore.is_file():
+        raise ValueError("Backup file does not exist")
+    image = "zillion-finance-community:" + build
+    docker("build", "--platform", release["platform"], "-t", image, str(ROOT / "image"))
+    container = "zfc-" + uuid.uuid4().hex
+    volume = container + "-data"
+    created = False
+    has_volume = False
+    fenced = False
+    activated = False
+    try:
+        docker(
+            "volume",
+            "create",
+            "--label",
+            LABEL + "=" + instance,
+            volume,
+            stdout=subprocess.DEVNULL,
+        )
+        has_volume = True
+        # No TCP listener, published ports, Docker socket mount or host filesystem mounts.
+        docker(
+            "run",
+            "-d",
+            "--platform",
+            release["platform"],
+            "--network",
+            "none",
+            "--restart",
+            "unless-stopped",
+            "--name",
+            container,
+            "--label",
+            LABEL + "=" + instance,
+            "-v",
+            volume + ":/var/lib/postgresql/data",
+            "-e",
+            "POSTGRES_DB=finance",
+            "-e",
+            "POSTGRES_INITDB_ARGS=--auth-local=peer",
+            image,
+            "postgres",
+            "-c",
+            "listen_addresses=",
+            stdout=subprocess.DEVNULL,
+        )
+        created = True
+        ready(container)
+        if state:
+            old = state["container"]
+            docker("start", old, stdout=subprocess.DEVNULL)
+            ready(old)
+            fenced = True
+            sql(old, "ALTER ROLE finance_community NOLOGIN")
+            sql(
+                old,
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='finance_community'",
+            )
+            restore = folder / ("before-upgrade-" + uuid.uuid4().hex + ".dump")
+            dump(old, restore)
+            print("Upgrade backup:", restore, file=sys.stderr)
+        provision(container, restore)
+        if state and (
+            sql(container, "SELECT owner_id FROM finance_community_identity")
+            != sql(old, "SELECT owner_id FROM finance_community_identity")
+            or accounting_snapshot(container) != accounting_snapshot(old)
+        ):
+            raise ValueError("Restored owner or trial balances differ")
+        new = {"container": container, "volume": volume, "build": build}
+        temp = folder / "installation.tmp"
+        temp.write_text(json.dumps(new))
+        os.replace(temp, folder / "installation.json")
+        activated = True
+    finally:
+        if not activated:
+            if fenced:
+                sql(old, "ALTER ROLE finance_community LOGIN")
+            if created:
+                docker("rm", "-f", container, stdout=subprocess.DEVNULL)
+            if has_volume:
+                docker("volume", "rm", volume, stdout=subprocess.DEVNULL)
+    if state:
+        docker("stop", old, stdout=subprocess.DEVNULL)
+        print("Previous container retained, stopped:", old, file=sys.stderr)
+
+
+def main():
+    global DOCKER
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--docker", default=DOCKER, help="path to Docker CLI")
+    parser.add_argument(
+        "--instance", default="personal", help="local installation name"
+    )
+    parser.add_argument(
+        "command",
+        choices=["init", "connect", "mcp", "backup", "restore", "upgrade", "stop", "doctor"],
+    )
+    parser.add_argument("file", nargs="?", type=Path)
+    parser.add_argument("--read-only", action="store_true", help="Restrict this MCP session to read tools")
+    args = parser.parse_args()
+    if args.read_only and args.command not in ("connect", "mcp"):
+        parser.error("--read-only applies to connect and mcp")
+    flags = ["--read-only"] if args.read_only else []
+    if not re.fullmatch("[a-z0-9][a-z0-9-]{0,39}", args.instance):
+        parser.error("invalid instance name")
+    if (args.command in ("backup", "restore")) != bool(args.file):
+        parser.error("only backup and restore take a file argument; both require it")
+    DOCKER = args.docker
+    host = (
+        os.environ.get("DOCKER_HOST") if not os.environ.get("DOCKER_CONTEXT") else None
+    )
+    if not host:
+        host = docker(
+            "context",
+            "inspect",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+            text=True,
+            stdout=subprocess.PIPE,
+        ).stdout.strip()
+    if not host.startswith(("unix://", "npipe://")):
+        raise ValueError("Select a local Docker context before using Finance (Community Edition)")
+    os.umask(0o077)
+    folder = Path.home() / ".zillion-finance-community" / args.instance
+    with locked(folder):
+        path = folder / "installation.json"
+        state = json.loads(path.read_text()) if path.exists() else None
+        if state:
+            identity(state["container"], args.instance)
+        if args.command in ("init", "restore", "upgrade"):
+            install(folder, args.instance, state, args.command, args.file)
+            print("Ready. Run connect to get the agent configuration.")
+            return
+        if not state:
+            raise ValueError("Run init first")
+        container = state["container"]
+        if args.command == "connect":
+            print(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "zillion-finance-community": {
+                                "command": sys.executable,
+                                "args": [
+                                    str(Path(__file__).resolve()),
+                                    "--docker",
+                                    DOCKER,
+                                    "--instance",
+                                    args.instance,
+                                    "mcp",
+                                    *flags,
+                                ],
+                            }
+                        }
+                    },
+                    indent=2,
+                )
+            )
+            return
+        if args.command == "stop":
+            docker("stop", container, stdout=subprocess.DEVNULL)
+            return
+        docker("start", container, stdout=subprocess.DEVNULL)
+        ready(container)
+        if args.command == "doctor":
+            release = bundled_release()
+            if release["build"] != state["build"]:
+                raise ValueError("Installed build differs. Use its launcher or run upgrade.")
+            check_mcp(container)
+            print(json.dumps({"version": release["version"], "platform": release["platform"],
+                              "schema": "ready", "mcp": "ready"}))
+            return
+        if args.command == "backup":
+            dump(container, args.file)
+            return
+    # Never hold the installation lock for an agent's session.
+    executable = shutil.which(DOCKER)
+    os.execv(
+        executable,
+        [
+            executable,
+            "exec",
+            "-i",
+            "-u",
+            "finance_community",
+            container,
+            "finance-community-mcp",
+            *flags,
+        ],
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(
+            "Finance (Community Edition): "
+            + (
+                str(exc)
+                if not isinstance(exc, subprocess.CalledProcessError)
+                else "Docker command failed; see diagnostic above"
+            )
+        )

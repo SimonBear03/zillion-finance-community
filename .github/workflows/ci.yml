@@ -1,0 +1,39 @@
+name: Finance Community
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show && cargo fmt --check && cargo test --locked
+      - run: node tools/governance/verify_agent_notes.mjs && node tools/governance/verify_bilingual_docs.mjs
+      - name: Exercise the Community Edition installer and MCP contract with synthetic data
+        run: |
+          rustup component add rust-docs
+          python3 -m venv "$RUNNER_TEMP/finance-community-test"
+          "$RUNNER_TEMP/finance-community-test/bin/pip" install 'mcp==2.3.0'
+          arch=$(docker version --format '{{.Server.Arch}}')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          mkdir "$RUNNER_TEMP/dist"
+          archive="$RUNNER_TEMP/dist/zillion-finance-community-$version-linux-$arch.tar.gz"
+          python3 community/package.py "$archive"
+          python3 tools/verify_release.py "$archive"
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/finance-community-test/bin/python" community/test_mcp.py "$RUNNER_TEMP/zillion-finance-community/zillion-finance-community"
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/dist/source-commit.txt"
+      - name: Collect tested archives for maintainer review
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: finance-community-${{ matrix.runner }}-${{ github.sha }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7

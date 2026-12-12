@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# The upstream entrypoint requires an initial password. All local connections use peer auth.
+# Generate it inside the container; it is never a Docker argument or image layer.
+export POSTGRES_PASSWORD="$(cat /proc/sys/kernel/random/uuid)"
+exec /usr/local/bin/docker-entrypoint.sh "$@"

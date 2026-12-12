@@ -1,0 +1,32 @@
+[package]
+name = "zillion-finance"
+version = "2.1.1"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "PolyForm-Noncommercial-1.0.0"
+
+[features]
+default = ["community"]
+community = []
+
+[[bin]]
+name = "finance-community-mcp"
+path = "src/bin/finance-community-mcp.rs"
+required-features = ["community"]
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "migrate", "macros", "uuid", "chrono", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { optional = true, version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+jsonwebtoken = { version = "9", optional = true }
+sha2 = "0.10"
+jsonschema = { version = "0.33", default-features = false }
+
+[lib]
+path = "src/engine.rs"
