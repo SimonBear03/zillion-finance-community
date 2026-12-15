@@ -126,7 +126,17 @@ def source_tree(dest):
             "publish = false",
             'publish = false\nlicense = "PolyForm-Noncommercial-1.0.0"',
         )
+    manifest = re.sub(r"^jsonwebtoken = .*\n", "", manifest, flags=re.M)
     (dest / "Cargo.toml").write_text(manifest)
+    # Prune the hosted JWT dependency from the copied lock without fetching upgrades.
+    subprocess.run(
+        ["cargo", "tree", "--offline", "--depth", "0"],
+        cwd=dest, check=True, stdout=subprocess.DEVNULL,
+    )
+    locked = tomllib.loads((dest / "Cargo.lock").read_text())
+    if any(pkg["name"] == "jsonwebtoken" for pkg in locked["package"]):
+        raise ValueError("Hosted JWT dependency in Community lock")
+
     shutil.copy2(COMMUNITY / "LICENSE", dest / "LICENSE")
     for name in [
         "LICENSE",
